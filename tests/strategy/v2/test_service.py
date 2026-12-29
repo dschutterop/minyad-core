@@ -422,3 +422,40 @@ def test_on_mqtt_queues_message_when_loop_is_available(monkeypatch):
 
     assert len(calls) == 1
     calls[0][1][0].close()
+
+
+def test_reload_applies_changed_soc_floor_to_active_plan():
+    svc = make_service()
+    svc.plan = DayPlan(date(2026, 7, 3), "NORMAL", 3.0, 20, 90)
+    svc.executor = service_module.StrategyExecutor(svc.settings, svc.plan)
+    svc.settings.values["battery.soc_floor"] = "75"
+
+    async def no_db_reload():
+        await asyncio.sleep(0)
+
+    svc.settings.reload = no_db_reload
+
+    asyncio.run(svc.reload())
+
+    assert svc.plan.effective_soc_floor == 75
+    assert svc.executor.plan.effective_soc_floor == 75
+
+
+def test_reload_settings_override_payload_reloads_without_touching_override():
+    svc = make_service()
+    seen = []
+
+    async def reload():
+        await asyncio.sleep(0)
+        seen.append("reload")
+
+    async def apply_payload(payload):
+        await asyncio.sleep(0)
+        seen.append("override")
+
+    svc.reload = reload
+    svc.overrides.apply_payload = apply_payload
+
+    asyncio.run(svc.handle_message("minyad/control/override", b'{"mode": "reload_settings"}'))
+
+    assert seen == ["reload"]

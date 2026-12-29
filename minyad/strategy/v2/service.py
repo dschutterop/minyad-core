@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import signal
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, time
 from typing import Any
 
@@ -113,6 +113,11 @@ class StrategyService:
             await self.reload()
             return
         if topic == "minyad/control/override":
+            if _is_reload_settings(decoded):
+                # The API announces battery settings changes on the override topic;
+                # that is not an override and must not clobber the active one.
+                await self.reload()
+                return
             await self.overrides.apply_payload(decoded)
             return
         if topic == "minyad/trade/prices":
@@ -248,8 +253,20 @@ class StrategyService:
 
     async def reload(self) -> None:
         await self.settings.reload()
-        if self.executor and self.plan:
-            self.executor.set_plan(self.plan)
+        if self.plan:
+            # The persisted day plan carries the floor/ceiling from when it was
+            # built; re-derive them so a changed soc_floor/soc_ceiling applies now.
+            fresh = self.planner.build_plan(self.plan.date, self.plan.forecast_ghi_kwh_m2, [])
+            self.plan = replace(
+                self.plan,
+                effective_soc_floor=fresh.effective_soc_floor,
+                effective_soc_ceiling=fresh.effective_soc_ceiling,
+                planned_soc_at_sunset=fresh.planned_soc_at_sunset,
+            )
+            self.floor_schedule = None
+            self.guard.set_floor_schedule(None)
+            if self.executor:
+                self.executor.set_plan(self.plan)
 
     async def recalculate(self) -> None:
         self.plan = await self.planner.recalculate()
@@ -359,6 +376,14 @@ def _parse_dt(value: str) -> datetime:
 def _parse_local_time(value: str) -> time:
     hour, minute = (int(part) for part in value.split(":", 1))
     return time(hour, minute)
+
+
+def _is_reload_settings(payload: str) -> bool:
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("mode") == "reload_settings"
 
 
 def _plan_payload(plan: DayPlan) -> dict[str, Any]:
