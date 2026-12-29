@@ -908,6 +908,16 @@ def _validate_battery_override_limits(
     return None
 
 
+def _validate_charge_to_target(target_soc: int | None, soc_floor: int, soc_ceiling: int, soc_value: float | None) -> str | None:
+    if soc_floor >= soc_ceiling:
+        return "soc_floor must be lower than soc_ceiling"
+    if target_soc is None or not soc_floor <= target_soc <= soc_ceiling:
+        return f"target_soc must be between soc_floor ({soc_floor}%) and soc_ceiling ({soc_ceiling}%)"
+    if soc_value is not None and soc_value >= target_soc:
+        return f"SoC {soc_value:g}% is already at or above target {target_soc}%"
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # Energy Command Center (frontend/views.py energy_center_body) view-model
 # helpers. Pure functions so the sign/threshold/freshness decisions the new

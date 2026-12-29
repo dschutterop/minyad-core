@@ -479,6 +479,10 @@ class ControlApp:
     async def apply_override(self, command: dict[str, Any]) -> None:
         if not self.controller:
             return
+        if command.get("mode") == "charge_to_target":
+            # Handled by strategy v2 (charges to target_soc, then resumes normal operation).
+            LOGGER.info("Ignoring charge_to_target override in control; handled by strategy v2")
+            return
         mode = OverrideMode(_normalize_override_mode(command.get("mode", "none")))
         watts = int(command.get("watts") or 0)
         duration = command.get("duration_seconds")

@@ -19,6 +19,7 @@ try:
         BATTERY_DEFAULTS,
         _normalize_battery_override_mode,
         _validate_battery_override_limits,
+        _validate_charge_to_target,
         active_battery_setpoint_w,
         battery_curve_power_w,
         battery_status_payload,
@@ -35,6 +36,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised by the API Docker im
         BATTERY_DEFAULTS,
         _normalize_battery_override_mode,
         _validate_battery_override_limits,
+        _validate_charge_to_target,
         active_battery_setpoint_w,
         battery_curve_power_w,
         battery_status_payload,
@@ -116,10 +118,15 @@ class AgentBatteryControlRequest(BaseModel):
 
 
 class BatteryOverrideRequest(BaseModel):
-    mode: Literal["none", "force_on", "force_charge", "force_off", "force_idle", "force_discharge", "pause"]
+    mode: Literal["none", "force_on", "force_charge", "force_off", "force_idle", "force_discharge", "pause", "charge_to_target"]
     watts: int | None = Field(default=None, ge=0)
     duration_seconds: int | None = Field(default=None, ge=1)
     override_soc_limits: bool = False
+    # charge_to_target: charge to target_soc, store soc_floor/soc_ceiling as the new
+    # battery settings (defaults: the current ones), then resume normal operation.
+    target_soc: int | None = Field(default=None, ge=0, le=100)
+    soc_floor: int | None = Field(default=None, ge=0, le=100)
+    soc_ceiling: int | None = Field(default=None, ge=0, le=100)
 
     @model_validator(mode="after")
     def validate_required_fields(self) -> BatteryOverrideRequest:
@@ -127,6 +134,8 @@ class BatteryOverrideRequest(BaseModel):
             raise ValueError("watts is required for force_charge and force_discharge")
         if self.mode == "pause" and self.duration_seconds is None:
             raise ValueError("duration_seconds is required for pause")
+        if self.mode == "charge_to_target" and self.target_soc is None:
+            raise ValueError("target_soc is required for charge_to_target")
         return self
 
 
@@ -337,7 +346,8 @@ async def api_control_battery(request: AgentBatteryControlRequest, session: Sess
 async def current_battery_override(session: AsyncSession) -> dict[str, Any] | None:
     row = (await session.execute(text("""
         select mode, watts, duration_seconds, expires_at,
-               coalesce(override_soc_limits, false) as override_soc_limits
+               coalesce(override_soc_limits, false) as override_soc_limits,
+               target_soc
         from battery_override
         where id = 1
     """))).mappings().first()
@@ -355,6 +365,7 @@ async def current_battery_override(session: AsyncSession) -> dict[str, Any] | No
         "duration_seconds": row["duration_seconds"],
         "expires_at": expires_at.isoformat() if expires_at else None,
         "override_soc_limits": bool(row["override_soc_limits"]),
+        "target_soc": row.get("target_soc"),
         "preserved": True,
     }
 
@@ -379,16 +390,28 @@ async def set_battery_override(request: BatteryOverrideRequest, session: Session
     max_charge_w = min(configured_max_w, hardware_max_w)
     max_discharge_w = int(settings.get("max_discharge_w", 5000))
     max_allowed_w = max_discharge_w if mode == "force_discharge" else max_charge_w
-    validation_error = _validate_battery_override_limits(request, mode, soc_value, soc_floor, soc_ceiling, max_allowed_w)
+    new_limits: dict[str, int] = {}
+    if mode == "charge_to_target":
+        new_limits = {
+            "soc_floor": request.soc_floor if request.soc_floor is not None else soc_floor,
+            "soc_ceiling": request.soc_ceiling if request.soc_ceiling is not None else soc_ceiling,
+        }
+        validation_error = _validate_charge_to_target(request.target_soc, new_limits["soc_floor"], new_limits["soc_ceiling"], soc_value)
+    else:
+        validation_error = _validate_battery_override_limits(request, mode, soc_value, soc_floor, soc_ceiling, max_allowed_w)
+    if validation_error is None and request.watts is not None and request.watts > max_allowed_w and mode == "charge_to_target":
+        validation_error = f"watts must not exceed MAX_CHARGE_W ({max_allowed_w})"
     if validation_error is not None:
         return JSONResponse(status_code=422, content={"detail": validation_error})
+    for key, value in new_limits.items():
+        await session.execute(text(SETTING_UPSERT_QUERY), {"key": f"battery.{key}", "value": str(value)})
     expires_at = datetime.now(UTC) + timedelta(seconds=request.duration_seconds) if request.duration_seconds else None
     await session.execute(
         text("""
-            insert into battery_override (id, mode, watts, duration_seconds, expires_at, override_soc_limits, updated_at)
-            values (1, :mode, :watts, :duration_seconds, :expires_at, :override_soc_limits, now())
+            insert into battery_override (id, mode, watts, duration_seconds, expires_at, override_soc_limits, target_soc, updated_at)
+            values (1, :mode, :watts, :duration_seconds, :expires_at, :override_soc_limits, :target_soc, now())
             on conflict (id) do update set mode=:mode, watts=:watts, duration_seconds=:duration_seconds,
-                expires_at=:expires_at, override_soc_limits=:override_soc_limits, updated_at=now()
+                expires_at=:expires_at, override_soc_limits=:override_soc_limits, target_soc=:target_soc, updated_at=now()
         """),
         {
             "mode": mode,
@@ -396,11 +419,16 @@ async def set_battery_override(request: BatteryOverrideRequest, session: Session
             "duration_seconds": request.duration_seconds,
             "expires_at": expires_at,
             "override_soc_limits": request.override_soc_limits,
+            "target_soc": request.target_soc if mode == "charge_to_target" else None,
         },
     )
     await session.commit()
     payload = request.model_dump()
     payload["mode"] = mode
+    if new_limits:
+        # Settings first so strategy/control already use the new floor/ceiling.
+        publish_battery_mqtt_settings(await battery_settings(session))
+        mqtt.client.publish(TOPIC_CONTROL_OVERRIDE, json.dumps({"mode": "reload_settings"}), qos=0, retain=False)
     mqtt.client.publish(TOPIC_CONTROL_OVERRIDE, json.dumps(payload), qos=0, retain=False)
     return {"status": "ok", **payload}
 

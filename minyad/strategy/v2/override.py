@@ -19,6 +19,7 @@ class Override:
     watts: int | None = None
     expires_at: datetime | None = None
     override_soc_limits: bool = False
+    target_soc: int | None = None
 
 
 class OverrideManager:
@@ -35,13 +36,14 @@ class OverrideManager:
         async with self.db_session_factory() as session:
             result = await session.execute(text("""
                 select mode, watts, expires_at,
-                       coalesce(override_soc_limits, false) as override_soc_limits
+                       coalesce(override_soc_limits, false) as override_soc_limits,
+                       target_soc
                 from battery_override
                 where id=1
             """))
             row = result.first()
         if row:
-            self.current = Override(row.mode, row.watts, row.expires_at, bool(row.override_soc_limits))
+            self.current = Override(row.mode, row.watts, row.expires_at, bool(row.override_soc_limits), row.target_soc)
 
     async def apply_payload(self, payload: str | bytes | dict[str, Any]) -> Override:
         if isinstance(payload, dict):
@@ -59,6 +61,7 @@ class OverrideManager:
             int(data["watts"]) if data.get("watts") is not None else None,
             expires_at,
             _truthy(data.get("override_soc_limits", False)),
+            int(data["target_soc"]) if mode == "charge_to_target" and data.get("target_soc") is not None else None,
         )
         self._cycle_started = False
         await self.persist()
@@ -70,16 +73,17 @@ class OverrideManager:
         async with self.db_session_factory() as session:
             await session.execute(
                 text("""
-                    insert into battery_override (id, mode, watts, expires_at, override_soc_limits, updated_at)
-                    values (1, :mode, :watts, :expires_at, :override_soc_limits, now())
+                    insert into battery_override (id, mode, watts, expires_at, override_soc_limits, target_soc, updated_at)
+                    values (1, :mode, :watts, :expires_at, :override_soc_limits, :target_soc, now())
                     on conflict (id) do update set mode=:mode, watts=:watts, expires_at=:expires_at,
-                        override_soc_limits=:override_soc_limits, updated_at=now()
+                        override_soc_limits=:override_soc_limits, target_soc=:target_soc, updated_at=now()
                 """),
                 {
                     "mode": self.current.mode,
                     "watts": self.current.watts,
                     "expires_at": self.current.expires_at,
                     "override_soc_limits": self.current.override_soc_limits,
+                    "target_soc": self.current.target_soc,
                 },
             )
             await session.commit()
@@ -110,11 +114,34 @@ class OverrideManager:
             return candidate_w, "override: expired after one charge/discharge cycle"
         if mode in {"force_idle", "pause"}:
             return 0, f"override: {mode}"
+        if mode == "charge_to_target":
+            return await self._charge_to_target(candidate_w, state)
         if mode in {"force_charge", "grid_charge_now"}:
             return self._force_charge(mode, state, plan.effective_soc_ceiling)
         if mode == "force_discharge":
             return self._force_discharge(state, plan.effective_soc_floor)
         return candidate_w, f"override: unknown mode {mode}"
+
+    async def _charge_to_target(self, candidate_w: int, state: ExecutorState) -> tuple[int, str]:
+        """Charge until the target SoC, then clear the override so normal operation resumes.
+
+        The new floor/ceiling were already stored as battery settings by the API,
+        so once the override clears the regular plan uses them.
+        """
+        target = self.current.target_soc
+        if target is None:
+            self.current = Override()
+            await self.persist()
+            return candidate_w, "override: charge_to_target without target_soc cleared"
+        if state.battery_soc is None:
+            return 0, "override: charge_to_target waiting for SoC"
+        if state.battery_soc >= target:
+            self.current = Override()
+            self._cycle_started = False
+            await self.persist()
+            return candidate_w, f"override: charge_to_target reached ({state.battery_soc}% >= {target}%)"
+        adjusted = min(abs(self.current.watts or self.settings.effective_max_charge_w), self.settings.effective_max_charge_w)
+        return adjusted, f"override: charge_to_target ({state.battery_soc}% -> {target}%)"
 
     def _force_charge(self, mode: str, state: ExecutorState, soc_ceiling: float) -> tuple[int, str]:
         if not self.current.override_soc_limits and state.battery_soc is not None and state.battery_soc >= soc_ceiling:

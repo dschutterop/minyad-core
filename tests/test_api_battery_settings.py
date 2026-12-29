@@ -153,3 +153,20 @@ def test_system_settings_update_rejects_unsupported_language():
 
     with pytest.raises(ValidationError):
         api_main.SystemSettingsUpdate(language="de")
+
+
+def test_charge_to_target_requires_target_soc():
+    api_main.BatteryOverrideRequest.model_rebuild(_types_namespace={"Literal": Literal})
+    with pytest.raises(ValidationError):
+        api_main.BatteryOverrideRequest(mode="charge_to_target")
+    request = api_main.BatteryOverrideRequest(mode="charge_to_target", target_soc=75, soc_floor=75, soc_ceiling=80)
+    assert request.watts is None
+
+
+def test_validate_charge_to_target_limits():
+    validate = api_main._validate_charge_to_target if hasattr(api_main, "_validate_charge_to_target") else None
+    assert validate is not None
+    assert validate(75, 75, 80, 50.0) is None
+    assert "lower than" in validate(75, 80, 80, 50.0)
+    assert "between" in validate(85, 75, 80, 50.0)
+    assert "already" in validate(75, 75, 80, 76.0)

@@ -678,6 +678,7 @@ def battery_control_body() -> str:
     </div>
     <div class='card'><h2>Battery override</h2>
       <button onclick='forceCharge()'>Force charge</button>
+      <button onclick='chargeToTarget()'>Charge to target</button>
       <button onclick='sendOverride({mode:"force_off"})'>Force stop</button>
       <button onclick='forceDischarge()'>Force discharge</button>
       <button onclick='sendOverride({mode:"pause", duration_seconds:3600})'>Pause (1h)</button>
@@ -720,6 +721,12 @@ def battery_control_body() -> str:
         loadBatteryStatus();
       }
       function forceCharge(){ const watts = Number(prompt('Charge watts?')); if(watts) sendOverride({mode:'force_charge', watts, override_soc_limits:confirm('SOC limit voor één charge-cyclus overriden?')}); }
+      function chargeToTarget(){
+        const target = Number(prompt('Laad tot SoC % (target)?')); if(!target) return;
+        const soc_floor = Number(prompt('Nieuwe floor %?', target)); if(Number.isNaN(soc_floor)) return;
+        const soc_ceiling = Number(prompt('Nieuwe ceiling %?', Math.min(100, target + 5))); if(!soc_ceiling) return;
+        sendOverride({mode:'charge_to_target', target_soc:target, soc_floor, soc_ceiling});
+      }
       function forceDischarge(){ const watts = Number(prompt('Discharge watts naar huis/net via GoodWe bridge?')); if(watts) sendOverride({mode:'force_discharge', watts, override_soc_limits:confirm('SOC limit voor één discharge-cyclus overriden?')}); }
       async function resumeNormal(){ if(confirm('Resume normal hysteresis control?')){ await fetch('/api/battery/override',{method:'DELETE'}); loadBatteryStatus(); } }
       loadBatteryStatus(); setInterval(loadBatteryStatus, 10000);

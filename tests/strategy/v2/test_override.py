@@ -84,3 +84,26 @@ def test_legacy_force_off_alias_idles_under_v2():
     asyncio.run(manager.apply_payload({"mode": "force_off"}))
     result = asyncio.run(manager.apply(700, ExecutorState(0, battery_soc=50), plan()))
     assert result == 0
+
+
+def test_charge_to_target_charges_until_target_then_resumes_normal():
+    manager = OverrideManager(Settings(initial={"battery.max_charge_w": "1440"}))
+    asyncio.run(manager.apply_payload({"mode": "charge_to_target", "watts": 1000, "target_soc": 75}))
+
+    adjusted, reason = asyncio.run(manager.apply_with_reason(-500, ExecutorState(0, battery_soc=50), plan()))
+    assert adjusted == 1000
+    assert reason == "override: charge_to_target (50% -> 75%)"
+
+    adjusted, reason = asyncio.run(manager.apply_with_reason(-500, ExecutorState(0, battery_soc=75), plan()))
+    assert adjusted == -500
+    assert reason == "override: charge_to_target reached (75% >= 75%)"
+    assert manager.current.mode == "none"
+    assert manager.current.target_soc is None
+
+
+def test_charge_to_target_holds_without_soc_and_defaults_to_max_charge():
+    manager = OverrideManager(Settings(initial={"battery.max_charge_w": "1440"}))
+    asyncio.run(manager.apply_payload({"mode": "charge_to_target", "target_soc": 75}))
+
+    assert asyncio.run(manager.apply(0, ExecutorState(0, battery_soc=None), plan())) == 0
+    assert asyncio.run(manager.apply(0, ExecutorState(0, battery_soc=40), plan())) == 1440
