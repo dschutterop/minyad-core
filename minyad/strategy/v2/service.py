@@ -67,6 +67,7 @@ class StrategyService:
         self.last_decision: StrategyDecision | None = None
         self.last_adjustment_log_at: datetime | None = None
         self.tick_lock = asyncio.Lock()
+        self._override_was_active = False
         self.scheduler: AsyncIOScheduler | None = None
 
     async def start(self) -> None:
@@ -156,6 +157,15 @@ class StrategyService:
         raw_setpoint = decision.setpoint_w
         self.update_floor_schedule(decision.timestamp)
         setpoint, override_reason = await self.overrides.apply_with_reason(decision.setpoint_w, self.state, self.plan)
+        override_active = self.overrides.current.mode not in {"none", None}
+        if self._override_was_active and not override_active:
+            # The executor balances from its current setpoint, which an override just
+            # set (e.g. a forced charge). Restart from 0 W so resuming normal control
+            # really ends the forced action instead of holding it inside the deadband.
+            setpoint = 0
+            override_reason = override_reason or "override ended; restarting normal control from 0W"
+            self.executor.current_setpoint_w = 0
+        self._override_was_active = override_active
         setpoint, guard_reason = self.guard.apply_with_reason(
             setpoint,
             self.state,

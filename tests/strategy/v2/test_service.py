@@ -459,3 +459,29 @@ def test_reload_settings_override_payload_reloads_without_touching_override():
     asyncio.run(svc.handle_message("minyad/control/override", b'{"mode": "reload_settings"}'))
 
     assert seen == ["reload"]
+
+
+def test_resume_normal_after_forced_charge_restarts_from_zero():
+    svc = make_service()
+    svc.plan = DayPlan(date(2026, 7, 3), "NORMAL", 3.0, 20, 90)
+    svc.executor = service_module.StrategyExecutor(svc.settings, svc.plan)
+    svc.state = ExecutorState(net_grid_w=0, battery_soc=50.0, battery_power_w=-1440)
+
+    async def noop(*_args):
+        await asyncio.sleep(0)
+
+    svc.log_setpoint = noop
+    svc.overrides.persist = noop
+
+    async def run():
+        await svc.handle_message("minyad/control/override", b'{"mode":"force_charge","watts":1440}')
+        await svc._tick_locked()
+        forced = svc.last_decision.setpoint_w
+        await svc.handle_message("minyad/control/override", b'{"mode":"none"}')
+        await svc._tick_locked()
+        return forced, svc.last_decision.setpoint_w
+
+    forced, resumed = asyncio.run(run())
+
+    assert forced == 1440
+    assert resumed == 0
